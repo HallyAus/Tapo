@@ -122,6 +122,8 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         self.entry = entry
         self.bridge = bridge
         self._emeter_support: dict[str, bool] = {}
+        self._emeter_failures: dict[str, int] = {}
+        self._emeter_skip_polls: dict[str, int] = {}
 
     async def _async_update_data(self) -> dict[str, CloudDevice]:
         probe_enabled = self.entry.options.get(CONF_LOCAL_PROBE, DEFAULT_LOCAL_PROBE)
@@ -192,7 +194,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
     async def _async_fetch_emeter(self, device: CloudDevice) -> None:
         """Fetch energy readings for devices that support them.
 
-        Support is probed once per device: known energy-monitoring models,
+        Probe known energy-monitoring models on the normal polling schedule,
         or a sysinfo feature string containing ENE.
         """
         device_id = device.device_id
@@ -205,6 +207,10 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         if not supported:
             device.emeter_supported = False
             return
+        remaining = self._emeter_skip_polls.get(device_id, 0)
+        if remaining:
+            self._emeter_skip_polls[device_id] = remaining - 1
+            return
         try:
             response = await self.bridge.async_device_request(
                 device.info, EMETER_REQUEST
@@ -216,12 +222,17 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
             device.emeter = _normalize_emeter(realtime)
             device.emeter_supported = True
             self._emeter_support[device_id] = True
+            self._emeter_failures.pop(device_id, None)
+            self._emeter_skip_polls.pop(device_id, None)
         elif self._emeter_support.get(device_id):
             # Previously worked: keep the entity, report unknown this cycle.
             device.emeter_supported = True
         else:
-            device.emeter_supported = False
-            self._emeter_support[device_id] = False
+            # An initial cloud failure does not establish lack of support.
+            # Retry on the next poll, then every 2, 4 or 8 polls until successful.
+            failures = min(self._emeter_failures.get(device_id, 0) + 1, 4)
+            self._emeter_failures[device_id] = failures
+            self._emeter_skip_polls[device_id] = 2 ** (failures - 1) - 1
 
     def _fire_presence_events(self, devices: dict[str, CloudDevice]) -> None:
         """Fire events when devices join or drop off the TP-Link cloud."""
