@@ -18,6 +18,7 @@
       }
     },
     "error": {
+      "wrong_account": "Sign in with the original TP-Link account. To use a different account, add it separately.",
       "invalid_auth": "Invalid email or password",
       "invalid_mfa_code": "Invalid verification code",
       "cannot_connect": "Could not reach the TP-Link cloud"
