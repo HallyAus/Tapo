@@ -18,12 +18,15 @@
       }
     },
     "error": {
+      "wrong_account": "Sign in with the original TP-Link account. To use a different account, add it separately.",
       "invalid_auth": "Invalid email or password",
       "invalid_mfa_code": "Invalid verification code",
       "cannot_connect": "Could not reach the TP-Link cloud"
     },
     "abort": {
+      "invalid_flow_state": "The sign-in session is invalid. Start sign-in again.",
       "already_configured": "This TP-Link account is already configured",
+      "unique_id_mismatch": "Sign in with the TP-Link account you used to set up this entry.",
       "reauth_successful": "Re-authentication was successful"
     }
   },

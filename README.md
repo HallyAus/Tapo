@@ -1,21 +1,17 @@
 # Tapo & Kasa Cloud Bridge for Home Assistant
 
-A [HACS](https://hacs.xyz) custom integration that controls **TP-Link Tapo and Kasa devices through TP-Link's cloud** — the same channel the official apps use.
+Use Home Assistant to read and control supported Tapo and Kasa devices through the TP-Link cloud. The bridge polls every 60 seconds by default. It needs internet access and a TP-Link account. Local discovery is optional.
 
-## Why this exists
+## What's new in 1.3.0
 
-TP-Link has been rolling out firmware updates that switch devices to a new local protocol called **TPAP** (SPAKE2+ handshake over TLS on port 4433, with device attestation certificates). The [python-kasa library](https://github.com/python-kasa/python-kasa/issues/1590) that Home Assistant's built-in TP-Link integration relies on **does not support TPAP**, and the [work to add it](https://github.com/python-kasa/python-kasa/pull/1592) is blocked on TP-Link's certificate infrastructure. When a device updates, it silently drops out of Home Assistant:
+* **Experimental SMART support.** If the app works but a bulb, plug or switch shows offline, the bridge can try the account's regional IoT service. A powered bulb can be connected while its light is off. An L530E test exposed a missing regional server. This revision adds account discovery and needs confirmation on that bulb.
+* **More reliable polling.** The bridge tries a paged inventory when a cloud rejects the legacy list request. Devices share session renewals. If a cloud asks the bridge to slow down, the bridge pauses requests to that cloud while the other continues. A failed refresh keeps the last inventory and blocks control until recovery.
+* **Switch confirmation.** The bridge checks the cloud and device replies for errors. A late acknowledgement cannot overwrite a newer poll. Writes are never automatically repeated after session expiry.
+* **Account recovery.** Reauthentication checks the original account before sending credentials and lets you correct a typo. Updating a stored session no longer reloads the integration.
+* **Energy readings.** If a meter reports power first and total energy later, the additional sensor appears automatically. Zero is a valid reading.
+* **Experimental KH100 support.** The bridge can discover KE100 radiator valves through their hub and show temperature and battery readings.
 
-> `Unsupported device ... with encrypt_scheme EncryptionScheme(is_support_https=True, encrypt_type='TPAP', http_port=4433, lv=2)`
-
-This has hit P100/P105/P110 plugs, P300 strips, wall switches, KH100 hubs, and more — and it will eventually reach every Tapo/Kasa device as firmware rolls out.
-
-**The device still works from the Tapo app** because the app talks to the device through TP-Link's cloud. This integration uses that same cloud channel, so:
-
-- ✅ Works on devices locked to TPAP firmware — no downgrade needed
-- ✅ Works for both **Tapo** and **Kasa** devices under one account
-- ✅ No local network access to the device required at all
-- ⚠️ It is **cloud polling** — it needs internet, and state updates are polled (default every 60 s), not instant
+See [Testing SMART devices](#experimental-support-for-smart-devices-reported-offline) for limitations and the diagnostic fields to share if a device stays unavailable.
 
 ## What you get
 
@@ -25,21 +21,16 @@ This has hit P100/P105/P110 plugs, P300 strips, wall switches, KH100 hubs, and m
 | Power strips (HS300, KP303, KP400, EP40, …) | One switch per outlet |
 | Bulbs (L510/L530, KL series, …) | Light (brightness, color, and color temperature where supported) |
 | Energy-monitoring devices (P110/P115, HS110, KP115/KP125, …) | Power, voltage, current, total energy sensors |
+| KE100 radiator valves paired to a KH100 | Temperature and battery sensors when reported by the hub. Read only and awaiting hardware confirmation. |
 | **Every device on the account** (incl. hubs, cameras, vacuums) | Cloud connectivity binary sensor |
 
-The integration also fires `tapo_cloud_device_offline` / `tapo_cloud_device_online` events on the Home Assistant event bus when a device drops off or rejoins the TP-Link cloud, so you can build automations that alert you the moment a firmware update knocks something out.
+The integration also fires `tapo_cloud_device_offline` / `tapo_cloud_device_online` events when the bridge confirms a change in cloud connectivity. For the experimental SMART route, two consecutive missed reads are required before an offline event.
 
 Each cloud-connectivity sensor exposes a `matter_capable` attribute flagging devices whose hardware is Matter-certified — those can be commissioned into Home Assistant's fully local Matter integration instead. See the [Matter migration guide](docs/MATTER.md) for the long-term exit strategy from TP-Link's protocol churn.
 
 ### Local protocol detection
 
-On every poll the integration also broadcasts TP-Link's discovery packets on your LAN (toggleable in options) and reports each device's **local** protocol as sensor attributes:
-
-- `local_protocol`: `iot` (legacy, fully local-capable), `klap`/`aes` (local-capable via the core `tplink` integration), or `tpap` (locked out of local control)
-- `tpap_locked`: `true` when the device can **only** be reached through the cloud — i.e. exactly the devices this integration exists for
-- `locally_controllable`: `true` when you could (also) use Home Assistant's built-in TP-Link integration for instant local control
-
-This gives you a live inventory of which devices the TPAP rollout has claimed so far.
+When local probing is enabled, the bridge sends UDP discovery queries on enabled private and link local IPv4 subnets selected by Home Assistant. It binds to a specific address on each subnet and ignores replies from other networks. You can disable this in **Configure** without disabling cloud control. The connection sensor reports the detected protocol in `local_protocol`. The `tpap_locked` and `locally_controllable` attributes describe the protocol seen by this bridge.
 
 ## Installation
 
@@ -59,7 +50,7 @@ Copy `custom_components/tapo_cloud` into your Home Assistant `config/custom_comp
 2. Sign in with your TP-Link account (the one you use in the Tapo/Kasa app).
 3. If your account has two-step verification, you'll be prompted for the code TP-Link emails you — once per cloud (Kasa and Tapo are separate clouds behind the same account).
 
-All devices registered to the account are discovered automatically. The polling interval is adjustable under the integration's **Configure** option (15–600 seconds).
+The bridge discovers devices returned by the two cloud lists. The polling interval is adjustable under the integration's **Configure** option (15–600 seconds).
 
 ## How it works
 
@@ -70,25 +61,28 @@ TP-Link runs two parallel clouds for the same account:
 | Endpoint | `n-wap.tplinkcloud.com` | `n-wap.i.tplinkcloud.com` |
 | Passthrough | V1 `{"method":"passthrough"}` on `/` | V2 `POST /api/v2/common/passthrough` |
 
-Every request is HMAC-SHA1-signed with app-level keys (the same signing the official Android apps perform), and commands are relayed to the device over the device's own persistent cloud connection. Since the device authenticates *outward* to the cloud, the local TPAP lockout is irrelevant.
+Account requests use HMAC-SHA1 signatures. The cloud relays commands over the device's own connection.
 
-The cloud endpoints present certificates from TP-Link's private CA, which is bundled with the integration.
+The bridge verifies HTTPS certificates using the system trust store and TP-Link's bundled CA. It checks the destination before sending credentials and refuses redirects. TP-Link's existing request format also requires an MD5 body digest and shared app signing keys. Those keys identify the application. Keep Home Assistant backups private because the config entry contains your account credentials. Avoid sharing raw HTTP traces, which can contain session tokens.
 
-Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-api](https://github.com/piekstra/tplink-cloud-api) project.
+### KH100 hubs and KE100 valves
 
-## Recommendations alongside this integration
+The KH100 must appear in the cloud inventory and the Tapo session must be able to reach its regional IoT service. Home Assistant does not need a direct connection to the valve network. The bridge reads the hub's child list and links each supported KE100 to its parent. If the hub omits a reading, its sensor can appear on a later poll. An unreachable valve or incomplete child list makes its existing readings unavailable. No heating commands are sent.
 
-- **Keep local control where you still can:** for devices not yet on TPAP firmware, the built-in TP-Link integration (local, instant) remains better. Use this integration for the devices that have been locked out, and as the safety net for the rest.
-- **Enable "Third-Party Compatibility"** in the Tapo app (Device → Settings) for every device that offers it — on many firmwares this re-enables the KLAP local protocol that Home Assistant supports natively.
-- **Disable auto-update** in the Tapo/Kasa app for devices that still work locally.
-- Watch [python-kasa#1590](https://github.com/python-kasa/python-kasa/issues/1590) — if native TPAP support lands upstream, local control returns via the core integration.
+### Experimental support for SMART devices reported offline
+
+Some bulbs, plugs and switches work in the mobile app while the device list reports `status: 0`. When the initial listing lacks a regional IoT server, the bridge queries the signed Tapo service directory and looks for an exact match in the account’s device list. A match can specify a different region from the account. The bridge only uses validated TP-Link HTTPS origins and refuses redirects. Once it has a route, the bridge tries a `get_device_info` read through `services-sync`. A valid `device_on: false` means that the device is connected and switched off. A successful read enables control through the same service. This route does not provide transitions or energy readings.
+
+After a missed SMART read, controls become unavailable and the connection sensor reports unknown. A second consecutive miss marks the device offline. A longer cloud outage can still look like a device outage. The bridge cannot use this route if neither cloud lists the device or provides a supported regional server.
+
+For testing, leave the bulb powered and switch it off in the app. Check that Home Assistant reports connected and off, then turn it on, change brightness and turn it off in Home Assistant. Check the physical bulb and the state after each poll. If it fails, share only the model, firmware, `regional_server_available`, `via_thing`, `smart_error` and `smart_error_code` from diagnostics. Keep account details, identifiers, URLs and raw responses private.
 
 ## Limitations
 
 - Cloud polling: state changes made outside HA can take up to one polling interval to appear.
 - Requires an internet connection and TP-Link's cloud to be up.
-- Bulb color/color-temperature support depends on the device exposing the Kasa lighting service through the cloud; Tapo bulbs may be limited to on/off.
-- Hubs, sensors, cameras, and vacuums are presence-only (connectivity sensor, no control).
+- Brightness and colour controls depend on what each bulb reports. Some models only support switching on and off.
+- Other hubs, sensors, cameras and vacuums expose cloud connectivity only.
 - TP-Link could change the cloud API at any time; this is an unofficial client.
 
 ## Credits & license

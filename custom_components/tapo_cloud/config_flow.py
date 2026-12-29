@@ -6,8 +6,12 @@ import uuid
 from typing import Any
 
 import voluptuous as vol
-
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -24,10 +28,11 @@ from .const import (
     CONF_KASA_REFRESH_TOKEN,
     CONF_LOCAL_PROBE,
     CONF_SCAN_INTERVAL,
-    DEFAULT_LOCAL_PROBE,
     CONF_TAPO_HOST,
     CONF_TAPO_REFRESH_TOKEN,
     CONF_TERM_ID,
+    COOLDOWNS_KEY,
+    DEFAULT_LOCAL_PROBE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
@@ -60,30 +65,51 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         self._bridge: TPLinkCloudBridge | None = None
         self._username: str = ""
-        self._password: str = ""
+        self._password: str | None = None
         self._term_id: str = ""
         self._cloud_states: dict[str, str] = {}
         self._mfa_cloud: str | None = None
         self._reauth_entry: ConfigEntry | None = None
+        self._retry_deadlines: dict[str, float] = {}
+
+    def _original_account(self) -> str:
+        """Prefer the entry's identity even if older saved login data disagrees."""
+        if self._reauth_entry is None:
+            return ""
+        value = self._reauth_entry.unique_id or self._reauth_entry.data.get(CONF_USERNAME)
+        return value.strip() if isinstance(value, str) else ""
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            self._username = user_input[CONF_USERNAME].strip()
-            self._password = user_input[CONF_PASSWORD]
-
+            username = user_input[CONF_USERNAME].strip()
+            account_id = username.lower()
             if self._reauth_entry is None:
-                await self.async_set_unique_id(self._username.lower())
+                await self.async_set_unique_id(account_id)
                 self._abort_if_unique_id_configured()
                 self._term_id = str(uuid.uuid4())
             else:
+                # Check the original account before starting a login or MFA challenge.
+                expected = self._original_account()
+                if not expected:
+                    return self.async_abort(reason="unique_id_mismatch")
+                if account_id != expected.lower():
+                    return self.async_show_form(
+                        step_id="user",
+                        data_schema=self.add_suggested_values_to_schema(
+                            USER_SCHEMA, {CONF_USERNAME: expected}
+                        ),
+                        errors={"base": "wrong_account"},
+                    )
                 self._term_id = self._reauth_entry.data.get(
                     CONF_TERM_ID, str(uuid.uuid4())
                 )
 
-            await self._async_create_bridge()
+            self._username = username
+            self._password = user_input[CONF_PASSWORD]
+            await self._async_create_bridge(self._password)
             self._cloud_states = {"kasa": _PENDING, "tapo": _PENDING}
             result = await self._async_advance()
             if result is not None:
@@ -102,7 +128,18 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Ask for the verification code TP-Link sent for one cloud."""
-        assert self._bridge is not None and self._mfa_cloud is not None
+        if (
+            self._bridge is None
+            or self._password is None
+            or self._mfa_cloud not in ("kasa", "tapo")
+            or self._cloud_states.get(self._mfa_cloud) != _NEEDS_MFA
+        ):
+            return self.async_abort(reason="invalid_flow_state")
+        if (
+            self._reauth_entry is not None
+            and self._username.lower() != self._original_account().lower()
+        ):
+            return self.async_abort(reason="unique_id_mismatch")
         errors: dict[str, str] = {}
         cloud = self._bridge.cloud_for(self._mfa_cloud)
 
@@ -140,18 +177,25 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
         self, entry_data: dict[str, Any]
     ) -> ConfigFlowResult:
         self._reauth_entry = self._get_reauth_entry()
-        self._username = entry_data.get(CONF_USERNAME, "")
+        self._username = self._original_account()
+        if not self._username:
+            return self.async_abort(reason="unique_id_mismatch")
         return await self.async_step_user()
 
-    async def _async_create_bridge(self) -> None:
+    async def _async_create_bridge(self, password: str) -> None:
         ssl_context = await self.hass.async_add_executor_job(build_ssl_context)
         self._bridge = TPLinkCloudBridge(
             async_get_clientsession(self.hass),
             ssl_context,
             self._username,
-            self._password,
+            password,
             self._term_id,
         )
+        if self._reauth_entry is not None:
+            self._retry_deadlines = self.hass.data.setdefault(COOLDOWNS_KEY, {}).setdefault(
+                self._reauth_entry.entry_id, {}
+            )
+        self._bridge.kasa.retry_deadlines = self._bridge.tapo.retry_deadlines = self._retry_deadlines
 
     async def _async_advance(self) -> ConfigFlowResult | None:
         """Drive both cloud logins forward; return the next flow step.
@@ -159,7 +203,14 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
         Returns None when the flow cannot complete (all logins failed) so
         the caller can re-render the user form with an error.
         """
-        assert self._bridge is not None
+        if (
+            self._bridge is None
+            or self._password is None
+            or self._mfa_cloud is not None
+            or self._cloud_states.keys() != {"kasa", "tapo"}
+            or _NEEDS_MFA in self._cloud_states.values()
+        ):
+            return self.async_abort(reason="invalid_flow_state")
         for cloud_type in ("kasa", "tapo"):
             if self._cloud_states[cloud_type] != _PENDING:
                 continue
@@ -178,6 +229,10 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._cloud_states[cloud_type] = _UNREACHABLE
 
         if _OK not in self._cloud_states.values():
+            # No challenge is outstanding. Do not keep failed credentials
+            # while the user is correcting the form.
+            self._bridge = None
+            self._password = None
             return None
         return self._finish()
 
@@ -188,7 +243,15 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
         return "cannot_connect"
 
     def _finish(self) -> ConfigFlowResult:
-        assert self._bridge is not None
+        if (
+            self._bridge is None
+            or self._password is None
+            or self._mfa_cloud is not None
+            or self._cloud_states.keys() != {"kasa", "tapo"}
+            or _OK not in self._cloud_states.values()
+            or not set(self._cloud_states.values()) <= {_OK, _AUTH_FAILED, _UNREACHABLE}
+        ):
+            return self.async_abort(reason="invalid_flow_state")
         data = {
             CONF_USERNAME: self._username,
             CONF_PASSWORD: self._password,
@@ -199,6 +262,8 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
             CONF_TAPO_HOST: self._bridge.tapo.host,
         }
         if self._reauth_entry is not None:
+            if self._username.lower() != self._original_account().lower():
+                return self.async_abort(reason="unique_id_mismatch")
             return self.async_update_reload_and_abort(
                 self._reauth_entry, data=data
             )

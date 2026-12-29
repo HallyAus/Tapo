@@ -4,6 +4,7 @@ from __future__ import annotations
 from homeassistant.const import Platform
 
 DOMAIN = "tapo_cloud"
+COOLDOWNS_KEY = f"{DOMAIN}_cooldowns"
 
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,

@@ -120,7 +120,7 @@ class TapoCloudLight(TapoCloudEntity, LightEntity):
 
     @property
     def supported_features(self) -> LightEntityFeature:
-        if self._light_state() is not None:
+        if self.device and not self.device.via_thing and self._light_state() is not None:
             return LightEntityFeature.TRANSITION
         return LightEntityFeature(0)
 
