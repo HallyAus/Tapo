@@ -63,6 +63,22 @@ async def poll(co):
     return co.data["bulb"]
 
 
+@pytest.mark.parametrize("kind", [1, ["SMART.TAPOBULB"], {"name": "SMART.TAPOBULB"}])
+async def test_malformed_type_does_not_interrupt_a_healthy_bulb(co, kind):
+    co.bridge.kasa.async_get_device_list.return_value = [
+        dict(BULB, deviceId="malformed", deviceType=kind),
+        dict(BULB, appServerUrlV2=REGION),
+    ]
+    http = co.bridge.tapo._session
+    http.post.return_value = service({"device_on": False})
+    assert (await poll(co)).via_thing
+    assert co.data["malformed"].device_type == ""
+    assert not co.data["malformed"].online
+    http.get.assert_not_called()
+    assert http.post.call_count == 1
+    assert http.post.call_args.args == (REGION + "/v1/things/bulb/services-sync",)
+
+
 async def test_gateway_only_listing_resolves_cross_region_and_confirms_light(co):
     cloud = co.bridge.tapo
     http = cloud._session

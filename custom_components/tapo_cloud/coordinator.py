@@ -32,9 +32,9 @@ from .const import (
     EVENT_DEVICE_ONLINE,
     LIGHT_DEVICE_TYPES,
     STATUS_ONLINE,
-    SWITCH_DEVICE_TYPES,
 )
 from .discovery import LocalInfo, async_probe_local, normalize_mac
+from .regional import SMART_TYPES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -77,7 +77,8 @@ class CloudDevice:
 
     @property
     def device_type(self) -> str:
-        return self.info.get("deviceType") or ""
+        kind = self.info.get("deviceType")
+        return kind if isinstance(kind, str) else ""
 
     @property
     def online(self) -> bool:
@@ -201,11 +202,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
         async def fetch_state(device: CloudDevice) -> None:
-            if (
-                device.info.get("status") == 0
-                and device.device_type.startswith("SMART.")
-                and device.device_type in LIGHT_DEVICE_TYPES | SWITCH_DEVICE_TYPES
-            ):
+            if device.info.get("status") == 0 and device.device_type in SMART_TYPES:
                 previous = (self.data or {}).get(device.device_id)
                 if not thing_server(device.info):
                     reason = device.info.get("_route_error")
