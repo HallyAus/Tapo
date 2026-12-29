@@ -79,6 +79,18 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._abort_if_unique_id_configured()
                 self._term_id = str(uuid.uuid4())
             else:
+                # Entries created without a unique ID still have a saved login.
+                original = self._reauth_entry.unique_id or self._reauth_entry.data.get(
+                    CONF_USERNAME, ""
+                )
+                if not original or self._username.lower() != original.strip().lower():
+                    return self.async_show_form(
+                        step_id="user",
+                        data_schema=self.add_suggested_values_to_schema(
+                            USER_SCHEMA, {CONF_USERNAME: original}
+                        ),
+                        errors={"base": "wrong_account"},
+                    )
                 self._term_id = self._reauth_entry.data.get(
                     CONF_TERM_ID, str(uuid.uuid4())
                 )
