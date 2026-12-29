@@ -1,6 +1,7 @@
 {
   "domain": "tapo_cloud",
   "name": "Tapo & Kasa Cloud Bridge",
+  "after_dependencies": ["network"],
   "codeowners": ["@HallyAus"],
   "config_flow": true,
   "dependencies": [],

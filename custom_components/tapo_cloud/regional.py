@@ -45,7 +45,9 @@ def matched_route(
     if not valid_thing_id(key) or key not in wanted:
         return None
     kind = record.get("deviceType")
-    if kind is not None and (not isinstance(kind, str) or kind not in SMART_TYPES):
+    if kind is not None and (
+        not isinstance(kind, str) or kind not in SMART_TYPES | {"SMART.KASAHUB"}
+    ):
         return None
     # A device can live in a different region. Never replace a malformed
     # device-specific URL with a guess about where its token belongs.

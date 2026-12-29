@@ -11,17 +11,21 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
+    PERCENTAGE,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
     UnitOfPower,
+    UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .coordinator import TapoCloudCoordinator
 from .entity import TapoCloudEntity
+from .hub import Valve
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -87,6 +91,15 @@ async def async_setup_entry(
         new_entities: list[SensorEntity] = []
         new_keys: set[tuple[str, str]] = set()
         for device_id, device in (coordinator.data or {}).items():
+            for child_id, valve in device.valves.items():
+                for reading in VALVE_READINGS:
+                    key = (f"{device_id}:{child_id}", reading.key)
+                    if key in known or getattr(valve, reading.key) is None:
+                        continue
+                    new_keys.add(key)
+                    new_entities.append(
+                        ValveSensor(coordinator, device_id, child_id, reading)
+                    )
             if not device.emeter_supported or not device.emeter:
                 continue
             for description in SENSOR_DESCRIPTIONS:
@@ -125,3 +138,63 @@ class TapoCloudSensor(TapoCloudEntity, SensorEntity):
         if device is None or not device.emeter:
             return None
         return device.emeter.get(self.entity_description.emeter_key)
+
+
+VALVE_READINGS = (
+    SensorEntityDescription(
+        key="temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=1,
+    ),
+    SensorEntityDescription(
+        key="battery",
+        device_class=SensorDeviceClass.BATTERY,
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+    ),
+)
+
+
+class ValveSensor(TapoCloudEntity, SensorEntity):
+    """A read-only measurement reported by a valve's parent hub."""
+
+    def __init__(
+        self,
+        coordinator: TapoCloudCoordinator,
+        hub_id: str,
+        child_id: str,
+        description: SensorEntityDescription,
+    ) -> None:
+        super().__init__(coordinator, hub_id)
+        self._child_id = child_id
+        self._identifier = f"{hub_id}:{child_id}"
+        self.entity_description = description
+        self._attr_unique_id = f"{self._identifier}_{description.key}"
+
+    @property
+    def valve(self) -> Valve | None:
+        return hub.valves.get(self._child_id) if (hub := self.device) else None
+
+    @property
+    def device_info(self) -> DeviceInfo | None:
+        if (valve := self.valve) is None:
+            return None
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._identifier)},
+            via_device=(DOMAIN, self._device_id),
+            name=valve.name,
+            manufacturer="TP-Link",
+            model="KE100",
+        )
+
+    @property
+    def available(self) -> bool:
+        return super().available and (valve := self.valve) is not None and valve.online
+
+    @property
+    def native_value(self) -> float | None:
+        if (valve := self.valve) is None or not valve.online:
+            return None
+        return getattr(valve, self.entity_description.key)

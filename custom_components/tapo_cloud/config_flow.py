@@ -31,6 +31,7 @@ from .const import (
     CONF_TAPO_HOST,
     CONF_TAPO_REFRESH_TOKEN,
     CONF_TERM_ID,
+    COOLDOWNS_KEY,
     DEFAULT_LOCAL_PROBE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -69,6 +70,7 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
         self._cloud_states: dict[str, str] = {}
         self._mfa_cloud: str | None = None
         self._reauth_entry: ConfigEntry | None = None
+        self._retry_deadlines: dict[str, float] = {}
 
     def _original_account(self) -> str:
         """Prefer the entry's identity even if older saved login data disagrees."""
@@ -189,6 +191,11 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
             password,
             self._term_id,
         )
+        if self._reauth_entry is not None:
+            self._retry_deadlines = self.hass.data.setdefault(COOLDOWNS_KEY, {}).setdefault(
+                self._reauth_entry.entry_id, {}
+            )
+        self._bridge.kasa.retry_deadlines = self._bridge.tapo.retry_deadlines = self._retry_deadlines
 
     async def _async_advance(self) -> ConfigFlowResult | None:
         """Drive both cloud logins forward; return the next flow step.

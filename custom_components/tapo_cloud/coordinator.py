@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
+from inspect import signature
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -17,6 +18,7 @@ from .api import (
     TPLinkCloudBridge,
     TPLinkCloudError,
     TPLinkMFARequiredError,
+    TPLinkRateLimited,
     thing_server,
 )
 from .const import (
@@ -34,12 +36,14 @@ from .const import (
     STATUS_ONLINE,
 )
 from .discovery import LocalInfo, async_probe_local, normalize_mac
+from .hub import Valve, is_kh100, read_valves
 from .regional import SMART_TYPES
 
 _LOGGER = logging.getLogger(__name__)
 
 # Limit concurrent cloud requests per refresh cycle.
 _MAX_CONCURRENCY = 6
+_SUPPORTS_RETRY_AFTER = "retry_after" in signature(UpdateFailed.__init__).parameters
 
 SYSINFO_REQUEST = {"system": {"get_sysinfo": None}}
 EMETER_REQUEST = {"emeter": {"get_realtime": {}}}
@@ -59,6 +63,7 @@ class CloudDevice:
     last_known_online: bool | None = None
     smart_error: str | None = None
     smart_error_code: int | None = None
+    valves: dict[str, Valve] = field(default_factory=dict)
 
     @property
     def device_id(self) -> str:
@@ -178,30 +183,28 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         self._emeter_skip_polls: dict[str, int] = {}
 
     async def _async_update_data(self) -> dict[str, CloudDevice]:
-        probe_enabled = self.entry.options.get(CONF_LOCAL_PROBE, DEFAULT_LOCAL_PROBE)
-        probe_task = (
-            asyncio.create_task(async_probe_local()) if probe_enabled else None
-        )
-        try:
-            raw_devices = await self.bridge.async_get_devices()
-        except (TPLinkAuthError, TPLinkMFARequiredError) as err:
-            if probe_task:
-                probe_task.cancel()
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except TPLinkCloudError as err:
-            if probe_task:
-                probe_task.cancel()
-            raise UpdateFailed(f"TP-Link cloud unreachable: {err}") from err
-
-        devices = {
-            raw["deviceId"]: CloudDevice(info=raw)
-            for raw in raw_devices
-            if raw.get("deviceId")
-        }
-
         semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
         async def fetch_state(device: CloudDevice) -> None:
+            if is_kh100(device.info):
+                if thing_server(device.info):
+                    try:
+                        async with semaphore, asyncio.timeout(12):
+                            valves = await read_valves(
+                                device.device_id,
+                                lambda command: self.bridge.async_smart_request(
+                                    device.info, command
+                                ),
+                            )
+                    except (TPLinkCloudError, TimeoutError):
+                        valves = None
+                    if valves is not None:
+                        device.valves = valves
+                        device.via_thing = True
+                        return
+                # A missing child list does not establish that the hub went offline.
+                device.presence_uncertain = not device.online
+                return
             if device.info.get("status") == 0 and device.device_type in SMART_TYPES:
                 previous = (self.data or {}).get(device.device_id)
                 if not thing_server(device.info):
@@ -213,7 +216,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                     else:
                         device.smart_error = "no_regional_route"
                     # A partial device list can omit a previously working route.
-                    device.presence_uncertain = (
+                    device.presence_uncertain = device.smart_error_code == 429 or (
                         previous is not None and previous.via_thing
                     )
                     return
@@ -240,7 +243,9 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                 if not device.via_thing:
                     # Status 0 alone is unreliable here. Wait for a second
                     # miss before reporting offline, without reusing state.
-                    device.presence_uncertain = previous is None or previous.online
+                    device.presence_uncertain = (
+                        device.smart_error_code == 429 or previous is None or previous.online
+                    )
                 return
             if not device.online:
                 _LOGGER.debug(
@@ -267,7 +272,32 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                     device.sysinfo = (response.get("system") or {}).get("get_sysinfo")
                 await self._async_fetch_emeter(device)
 
-        await asyncio.gather(*(fetch_state(device) for device in devices.values()))
+        probe_enabled = self.entry.options.get(CONF_LOCAL_PROBE, DEFAULT_LOCAL_PROBE)
+        probe_task = (
+            asyncio.create_task(async_probe_local(self.hass)) if probe_enabled else None
+        )
+        try:
+            try:
+                raw_devices = await self.bridge.async_get_devices()
+            except (TPLinkAuthError, TPLinkMFARequiredError) as err:
+                raise ConfigEntryAuthFailed(str(err)) from err
+            except TPLinkCloudError as err:
+                if isinstance(err, TPLinkRateLimited) and _SUPPORTS_RETRY_AFTER:
+                    raise UpdateFailed(str(err), retry_after=err.retry_after) from err
+                raise UpdateFailed(f"TP-Link cloud unreachable: {err}") from err
+
+            devices = {
+                raw["deviceId"]: CloudDevice(info=raw)
+                for raw in raw_devices
+                if raw.get("deviceId")
+            }
+            await asyncio.gather(*(fetch_state(device) for device in devices.values()))
+        except BaseException:
+            # A failed or cancelled poll must not leave discovery sockets running.
+            if probe_task:
+                probe_task.cancel()
+                await asyncio.gather(probe_task, return_exceptions=True)
+            raise
 
         if probe_task:
             try:

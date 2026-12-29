@@ -52,6 +52,7 @@ async def test_no_successful_inventory_is_a_failed_refresh(bridge, failure, expe
     with pytest.raises(expected):
         await TapoCloudCoordinator._async_update_data(co)
     co._fire_presence_events.assert_not_called()
+    bridge.kasa.async_get_device_list.side_effect = None
     bridge.tapo.async_get_device_list.side_effect = None
     assert await bridge.async_get_devices() == []
 

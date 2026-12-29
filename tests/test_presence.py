@@ -184,3 +184,20 @@ async def test_l530e_brightness_and_power_round_trip_with_refresh():
     assert light.available and not light.is_on
     assert not events(co)
     co.bridge.async_device_request.assert_not_awaited()
+
+
+async def test_rate_limit_does_not_fire_offline_event_or_allow_control():
+    from custom_components.tapo_cloud.api import TPLinkRateLimited
+
+    co = coordinator_for(
+        {"device_on": True},
+        TPLinkRateLimited(120),
+        TPLinkRateLimited(60),
+        {"device_on": False},
+    )
+    assert await poll(co) is True
+    for _ in range(2):
+        assert await poll(co) is None
+        assert not TapoCloudLight(co, "bulb").available
+    assert await poll(co) is True
+    assert not events(co)

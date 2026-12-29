@@ -24,15 +24,20 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import ssl
 import uuid
 from copy import copy
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 
+from .const import LIGHT_DEVICE_TYPES, SWITCH_DEVICE_TYPES
+from .hub import is_kh100
 from .regional import (
     IOT_SERVICE,
     SMART_TYPES,
@@ -67,6 +72,12 @@ PATH_REFRESH = "/api/v2/account/refreshToken"
 PATH_MFA_LOGIN = "/api/v2/account/checkMFACodeAndLogin"
 PATH_TAPO_PASSTHROUGH = "/api/v2/common/passthrough"
 PATH_SERVICE_URL = "/api/v2/common/getAppServiceUrl"
+PATH_LIST_PAGE = "/api/v2/common/getDeviceListByPage"
+_PAGE_SIZE = 20
+_LIST_TYPES = sorted(LIGHT_DEVICE_TYPES | SWITCH_DEVICE_TYPES | {
+    "SMART.IPCAMERA", "SMART.TAPOHUB", "SMART.KASAHUB", "SMART.TAPOSENSOR",
+    "SMART.TAPOROBOVAC",
+})
 _CLOUD_PATHS = {
     "/",
     PATH_ACCOUNT_STATUS,
@@ -74,6 +85,7 @@ _CLOUD_PATHS = {
     PATH_REFRESH,
     PATH_MFA_LOGIN,
     PATH_SERVICE_URL,
+    PATH_LIST_PAGE,
     PATH_TAPO_PASSTHROUGH,
 }
 
@@ -94,6 +106,30 @@ class TPLinkCloudError(Exception):
     def __init__(self, message: str, error_code: int | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code if type(error_code) is int else None
+
+
+def _retry_delay(value: str | None) -> int:
+    """Read Retry-After seconds or a GMT date, bounded to one day."""
+    if not isinstance(value, str) or not value:
+        return 60
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            seconds = int(value.lstrip("0")[:6] or "0")
+        else:
+            target = parsedate_to_datetime(value)
+            seconds = math.ceil((target - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 60
+    return max(1, min(86400, seconds))
+
+
+class TPLinkRateLimited(TPLinkCloudError):
+    """No requests should reach this cloud until its cooldown expires."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("TP-Link cloud rate limit reached", error_code=429)
+        self.retry_after = retry_after
 
 
 class TPLinkAuthError(TPLinkCloudError):
@@ -205,13 +241,13 @@ def _thing_result(envelope: Any, method: str | None = None) -> dict[str, Any]:
         if not isinstance(results, list) or len(results) != 1:
             raise TPLinkCloudError("Expected one IoT response")
         result = results[0]
+        if method is not None and result.get("method", method) != method:
+            raise TPLinkCloudError("Unexpected SMART response method")
         if type(result.get("error_code")) is not int or result["error_code"] != 0:
             raise TPLinkCloudError("SMART device rejected request", result.get("error_code"))
         payload = result.get("result", {})
         if isinstance(payload, dict):
             if method == "set_device_info":
-                if result.get("method", method) != method:
-                    raise TPLinkCloudError("Unexpected SMART acknowledgement")
                 _check_write_status(
                     envelope, envelope["outputParams"], data, data["result"], result, payload
                 )
@@ -237,6 +273,8 @@ class TPLinkCloud:
         self._ssl = ssl_context
         self.cloud_type = cloud_type
         self._term_id = term_id
+        self.retry_deadlines: dict[str, float] = {}
+        self._use_paged_list = False
 
         if cloud_type == "tapo":
             self._access_key = TAPO_ACCESS_KEY
@@ -269,6 +307,19 @@ class TPLinkCloud:
             "Content-Type": "application/json;charset=UTF-8",
         }
 
+    def _check_cooldown(self, response: aiohttp.ClientResponse | None = None) -> None:
+        """Gate every transport and retain the longest concurrent HTTP 429 limit."""
+        if response is not None and response.status != 429:
+            return
+        now = asyncio.get_running_loop().time()
+        until = self.retry_deadlines.get(self.cloud_type, 0.0)
+        if response is not None:
+            delay = _retry_delay(response.headers.get("Retry-After"))
+            until = max(until, now + delay)
+            self.retry_deadlines[self.cloud_type] = until
+        if until > now:
+            raise TPLinkRateLimited(math.ceil(until - now))
+
     async def _post(
         self,
         base_url: str,
@@ -297,6 +348,7 @@ class TPLinkCloud:
         }
         url = origin if url_path == "/" else f"{origin}{url_path}"
         try:
+            self._check_cooldown()
             async with self._session.post(
                 url,
                 data=body_json,
@@ -306,6 +358,7 @@ class TPLinkCloud:
                 timeout=REQUEST_TIMEOUT,
                 allow_redirects=False,
             ) as response:
+                self._check_cooldown(response)
                 if response.status != 200:
                     raise TPLinkCloudError("Cloud HTTP request failed", response.status)
                 envelope = await response.json(content_type=None)
@@ -414,8 +467,18 @@ class TPLinkCloud:
         raise TPLinkCloudError("Token refresh failed", error_code)
 
     async def async_get_device_list(self) -> list[dict[str, Any]]:
-        """Return the raw device list registered to this cloud."""
+        """Use paged inventory when the cloud rejects the legacy list method."""
+        if self._use_paged_list:
+            return await self._async_paged_list()
         envelope = await self._post(self.host, "/", {"method": "getDeviceList"})
+        if envelope.get("error_code") in (-20103, -20104):
+            devices = await self._async_paged_list()
+            self._use_paged_list = True
+            return devices
+        return self._list_records(envelope)
+
+    @staticmethod
+    def _list_records(envelope: dict[str, Any]) -> list[dict[str, Any]]:
         error_code = envelope.get("error_code")
         if error_code == 0:
             result = envelope.get("result")
@@ -434,6 +497,43 @@ class TPLinkCloud:
         if error_code == ERR_TOKEN_EXPIRED:
             raise TPLinkTokenExpiredError("Auth token expired", error_code=error_code)
         raise TPLinkCloudError("Device list request failed", error_code)
+
+    async def _async_paged_list(self) -> list[dict[str, Any]]:
+        """Never replace the inventory with only the first page of an account."""
+        devices: dict[str, dict[str, Any]] = {}
+        index = 0
+        expected_total: int | None = None
+        for _ in range(50):
+            reply = await self._post(
+                self.host,
+                PATH_LIST_PAGE,
+                {"deviceTypeList": _LIST_TYPES, "index": index, "limit": _PAGE_SIZE},
+            )
+            records = self._list_records(reply)
+            result = reply["result"]
+            count = len(result["deviceList"])
+            total = result.get("totalNum", result.get("total"))
+            offset = result.get("index", index)
+            if type(offset) is not int or offset != index:
+                raise TPLinkCloudError("Unexpected inventory page")
+            if index == 0:
+                expected_total = total
+            if total != expected_total or (
+                total is not None and (type(total) is not int or total < index + count)
+            ):
+                raise TPLinkCloudError("Inconsistent inventory size")
+            devices.update((d["deviceId"], d) for d in records)
+            index += count
+            if len(devices) != index or count > _PAGE_SIZE:
+                raise TPLinkCloudError("Invalid or repeated inventory records")
+            if total is not None:
+                if index == total:
+                    return list(devices.values())
+                if not count:
+                    raise TPLinkCloudError("Incomplete device list")
+            elif count < _PAGE_SIZE:
+                return list(devices.values())
+        raise TPLinkCloudError("Device list exceeded page limit")
 
     def _iot_headers(self) -> dict[str, str]:
         """IoT endpoints use the Tapo session, separate from the Kasa login."""
@@ -464,6 +564,7 @@ class TPLinkCloud:
         routes: dict[str, str] = {}
         for page in range(10):
             try:
+                self._check_cooldown()
                 async with self._session.get(
                     f"{server}/v2/things",
                     params={"page": page, "pageSize": 100},
@@ -472,6 +573,7 @@ class TPLinkCloud:
                     timeout=aiohttp.ClientTimeout(total=6),
                     allow_redirects=False,
                 ) as response:
+                    self._check_cooldown(response)
                     if response.status == 401:
                         raise TPLinkTokenExpiredError("IoT session expired", 401)
                     if response.status != 200:
@@ -511,10 +613,12 @@ class TPLinkCloud:
         request = {"method": "multipleRequest", "params": {"requests": [command]}}
         body = {"serviceId": "passthrough", "inputParams": {"requestData": request}}
         try:
+            self._check_cooldown()
             async with self._session.post(
                 url, json=body, headers=headers, ssl=self._ssl,
                 timeout=REQUEST_TIMEOUT, allow_redirects=False,
             ) as response:
+                self._check_cooldown(response)
                 if response.status == 401:
                     raise TPLinkTokenExpiredError("IoT session expired", 401)
                 if response.status != 200:
@@ -522,7 +626,10 @@ class TPLinkCloud:
                 envelope = await response.json(content_type=None)
         except (TimeoutError, aiohttp.ClientError, ValueError):
             raise TPLinkCloudError("IoT service request failed") from None
-        return _thing_result(envelope, command.get("method"))
+        payload = _thing_result(envelope, command.get("method"))
+        if payload.get("device_id", device_id) != device_id:
+            raise TPLinkCloudError("Unexpected SMART response device")
+        return payload
 
     async def async_passthrough(
         self, app_server_url: str, device_id: str, request_data: dict[str, Any]
@@ -607,6 +714,9 @@ class TPLinkCloudBridge:
                     raise TPLinkCloudError("Cloud login returned no token")
                 self._rejections.pop(cloud, None)
                 self._retry_login_at.pop(cloud, None)
+            except TPLinkRateLimited:
+                # The transport tracks expiry independently of the poll.
+                raise
             except TPLinkCloudError as err:
                 self._login_errors[cloud] = copy(err)
                 if isinstance(err, (TPLinkAuthError, TPLinkMFARequiredError)):
@@ -685,17 +795,24 @@ class TPLinkCloudBridge:
                     # Keep the Kasa route, but retain a regional Tapo fallback.
                     devices[device_id]["appServerUrlV2"] = server
 
-        # A valid empty list is different from losing both clouds. Only ask
-        # for reauthentication if both clouds actually rejected the login.
-        if len(failures) == 2:
-            if all(isinstance(e, (TPLinkAuthError, TPLinkMFARequiredError)) for e in failures):
+        if not devices and failures:
+            delays = [e.retry_after for e in failures if isinstance(e, TPLinkRateLimited)]
+            if delays:
+                raise TPLinkRateLimited(min(delays))
+            # An empty peer cannot mask rejected credentials. A transient
+            # outage should be retried before asking for a new password.
+            if all(isinstance(err, (TPLinkAuthError, TPLinkMFARequiredError)) for err in failures):
                 raise failures[0]
-            raise TPLinkCloudError("Neither cloud returned a device list")
+            if len(failures) == 2:
+                raise TPLinkCloudError("Both cloud device lists failed")
+            raise TPLinkCloudError("No devices returned during a partial outage")
         missing = {
             key for key, device in devices.items()
-            if device.get("status") == 0
-            and isinstance(device.get("deviceType"), str)
-            and device["deviceType"] in SMART_TYPES
+            if (is_kh100(device) or (
+                device.get("status") == 0
+                and isinstance(device.get("deviceType"), str)
+                and device["deviceType"] in SMART_TYPES
+            ))
             and valid_thing_id(key)
             and not thing_server(device)
             and all(
@@ -751,7 +868,7 @@ class TPLinkCloudBridge:
         return await self._async_call(
             self.tapo,
             lambda: self.tapo.async_thing_service(server, device["deviceId"], command),
-            retry=command.get("method") == "get_device_info",
+            retry=command.get("method") in ("get_device_info", "get_child_device_list"),
         )
 
     async def async_device_request(

@@ -22,7 +22,8 @@
 
 - [x] Color and color-temperature support for bulbs (v1.1.0), including
       transitions, for bulbs exposing the lighting service via the cloud.
-- [ ] Tapo hub (KH100) child devices (TRVs, sensors) via cloud.
+- [x] Add experimental KH100 cloud discovery for KE100 temperature and battery sensors.
+- [ ] Confirm KH100 and KE100 readings on hardware and assess other hub models separately.
 - [x] Per-device "TPAP-locked" detection via local discovery probe (v1.2.0):
       `local_protocol`, `tpap_locked`, and `locally_controllable` attributes
       on each Cloud connection sensor.
