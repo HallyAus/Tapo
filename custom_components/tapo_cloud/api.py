@@ -163,7 +163,20 @@ def thing_server(device: dict[str, Any]) -> str | None:
     )
 
 
-def _check_relay_result(response: dict[str, Any] | None) -> None:
+def _check_write_status(*sections: dict[str, Any]) -> None:
+    """A rejection at any layer overrides a nested success."""
+    for section in sections:
+        for key in ("err_code", "error_code"):
+            code = section.get(key, 0)
+            if type(code) is not int:
+                raise TPLinkCloudError("Invalid write acknowledgement")
+            if code != 0:
+                raise TPLinkCloudError("Device rejected command", code)
+
+
+def _check_relay_result(
+    envelope: dict[str, Any], response: dict[str, Any] | None
+) -> None:
     """A successful cloud relay does not guarantee the device accepted the write."""
     if response is None:
         raise TPLinkCloudError("Missing relay response")
@@ -171,16 +184,10 @@ def _check_relay_result(response: dict[str, Any] | None) -> None:
     ack = system.get("set_relay_state") if isinstance(system, dict) else None
     if not isinstance(ack, dict) or "err_code" not in ack:
         raise TPLinkCloudError("Missing relay acknowledgement")
-    for section in (response, system, ack):
-        for key in ("err_code", "error_code"):
-            code = section.get(key, 0)
-            if type(code) is not int:
-                raise TPLinkCloudError("Invalid relay acknowledgement")
-            if code != 0:
-                raise TPLinkCloudError("Device rejected relay command", code)
+    _check_write_status(envelope, envelope["result"], response, system, ack)
 
 
-def _thing_result(envelope: Any) -> dict[str, Any]:
+def _thing_result(envelope: Any, method: str | None = None) -> dict[str, Any]:
     """Unwrap services-sync without including response contents in errors."""
     if isinstance(envelope, dict) and envelope.get("code") == 401:
         raise TPLinkTokenExpiredError("IoT session expired", 401)
@@ -202,6 +209,14 @@ def _thing_result(envelope: Any) -> dict[str, Any]:
             raise TPLinkCloudError("SMART device rejected request", result.get("error_code"))
         payload = result.get("result", {})
         if isinstance(payload, dict):
+            if method == "set_device_info":
+                if result.get("method", method) != method:
+                    raise TPLinkCloudError("Unexpected SMART acknowledgement")
+                _check_write_status(
+                    envelope, envelope["outputParams"], data, data["result"], result, payload
+                )
+                if type(envelope.get("code", 0)) is not int:
+                    raise TPLinkCloudError("Invalid IoT service status")
             return payload
     except (AttributeError, KeyError, TypeError, ValueError):
         pass
@@ -507,7 +522,7 @@ class TPLinkCloud:
                 envelope = await response.json(content_type=None)
         except (TimeoutError, aiohttp.ClientError, ValueError):
             raise TPLinkCloudError("IoT service request failed") from None
-        return _thing_result(envelope)
+        return _thing_result(envelope, command.get("method"))
 
     async def async_passthrough(
         self, app_server_url: str, device_id: str, request_data: dict[str, Any]
@@ -546,7 +561,7 @@ class TPLinkCloud:
         if response_data is not None and not isinstance(response_data, dict):
             raise TPLinkCloudError("Invalid passthrough response")
         if "set_relay_state" in request_data.get("system", {}):
-            _check_relay_result(response_data)
+            _check_relay_result(envelope, response_data)
         return response_data
 
 

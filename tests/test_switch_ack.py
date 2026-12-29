@@ -4,6 +4,7 @@ import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.tapo_cloud.api import (
     ERR_TOKEN_EXPIRED,
@@ -163,3 +164,95 @@ async def test_smart_switch_accepts_empty_validated_payload():
         {"method": "set_device_info", "params": {"device_on": True}},
     )
     co.bridge.async_device_request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "item,accepted",
+    [
+        ({"error_code": -1}, False),
+        ({"error_code": 0, "err_code": -1}, False),
+        ({"error_code": 0, "result": {"error_code": -1}}, False),
+        ({"error_code": 0, "method": "get_device_info"}, False),
+        ({"error_code": 0, "method": "set_device_info"}, True),
+        ({"error_code": 0, "result": {}}, True),
+    ],
+)
+async def test_smart_switch_requires_valid_write_ack(item, accepted):
+    session = MagicMock()
+    response = session.post.return_value.__aenter__.return_value
+    response.status = 200
+    response.json = AsyncMock(
+        return_value={
+            "outputParams": {"responseData": {"result": {"responses": [item]}}}
+        }
+    )
+    co = MagicMock()
+    co.last_update_success = True
+    co.async_send_command = TapoCloudCoordinator.async_send_command.__get__(co)
+    co.async_request_refresh = AsyncMock()
+    co.bridge = TPLinkCloudBridge(session, None, "user", "password", "term")
+    co.bridge.tapo.token = "fixture"
+    co.data = {
+        "plug": CloudDevice(
+            info={
+                "deviceId": "plug",
+                "status": 0,
+                "appServerUrlV2": "https://use1-app-server.iot.i.tplinkcloud.com",
+            },
+            sysinfo={"relay_state": 1},
+            via_thing=True,
+        )
+    }
+    entity = TapoCloudSwitch(co, "plug")
+    entity.async_write_ha_state = MagicMock()
+    if accepted:
+        await entity.async_turn_off()
+        assert entity.is_on is False
+        entity.async_write_ha_state.assert_called_once()
+        co.async_request_refresh.assert_awaited_once()
+    else:
+        with pytest.raises(TPLinkCloudError):
+            await entity.async_turn_off()
+        assert entity.is_on is True
+        entity.async_write_ha_state.assert_not_called()
+        co.async_request_refresh.assert_not_awaited()
+    session.post.assert_called_once()
+
+
+async def test_stale_switch_cannot_command_a_changed_strip(switch):
+    post = switch.coordinator.bridge.kasa._post
+    post.return_value = envelope(relay(0))
+    switch.device.sysinfo = {"children": [{"id": "other", "state": 0}]}
+    with pytest.raises(UpdateFailed):
+        await switch.async_turn_on()
+    post.assert_not_awaited()
+    switch.async_write_ha_state.assert_not_called()
+    assert switch.device.sysinfo == {"children": [{"id": "other", "state": 0}]}
+
+
+@pytest.mark.parametrize("key", ["err_code", "error_code"])
+async def test_wrapper_rejection_overrides_relay_ack(switch, key):
+    reply = envelope(relay(0))
+    reply["result"][key] = -1
+    post = switch.coordinator.bridge.kasa._post
+    post.return_value = reply
+    with pytest.raises(TPLinkCloudError):
+        await switch.async_turn_on()
+    assert switch.is_on is False
+    switch.async_write_ha_state.assert_not_called()
+    post.assert_awaited_once()
+
+
+async def test_late_ack_does_not_overwrite_new_snapshot(switch):
+    async def refresh_during_command(*args):
+        switch.coordinator.data["plug"] = CloudDevice(
+            info={"deviceId": "plug", "status": 1},
+            sysinfo={"relay_state": 0, "children": [{"id": "outlet", "state": 0}]},
+        )
+        return envelope(relay(0))
+
+    switch.coordinator.bridge.kasa._post.side_effect = refresh_during_command
+    await switch.async_turn_on()
+    assert switch.is_on is False
+    switch.async_write_ha_state.assert_not_called()
+    switch.coordinator.async_request_refresh.assert_awaited_once()

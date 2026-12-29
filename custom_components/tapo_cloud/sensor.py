@@ -85,6 +85,7 @@ async def async_setup_entry(
     @callback
     def _sync_entities() -> None:
         new_entities: list[SensorEntity] = []
+        new_keys: set[tuple[str, str]] = set()
         for device_id, device in (coordinator.data or {}).items():
             if not device.emeter_supported or not device.emeter:
                 continue
@@ -92,10 +93,12 @@ async def async_setup_entry(
                 key = (device_id, description.key)
                 if key in known or device.emeter.get(description.emeter_key) is None:
                     continue
-                known.add(key)
+                new_keys.add(key)
                 new_entities.append(TapoCloudSensor(coordinator, device_id, description))
         if new_entities:
             async_add_entities(new_entities)
+            # A rejected batch must be eligible for the next coordinator update.
+            known.update(new_keys)
 
     _sync_entities()
     entry.async_on_unload(coordinator.async_add_listener(_sync_entities))

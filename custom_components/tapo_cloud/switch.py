@@ -7,6 +7,7 @@ from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .const import DOMAIN, SWITCH_DEVICE_TYPES, WALL_SWITCH_MODEL_PREFIXES
 from .coordinator import TapoCloudCoordinator
@@ -99,13 +100,15 @@ class TapoCloudSwitch(TapoCloudEntity, SwitchEntity):
         await self._async_set_state(0)
 
     async def _async_set_state(self, state: int) -> None:
+        device = self.device
+        if device is None or device.sysinfo is None or device.children or self.is_on is None:
+            raise UpdateFailed("No current relay state")
         await self.coordinator.async_send_command(
             self._device_id, _relay_request(state)
         )
-        device = self.device
-        if device and device.sysinfo is not None:
+        if self.device is device and self.coordinator.last_update_success:
             device.sysinfo["relay_state"] = state
-        self.async_write_ha_state()
+            self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
 
@@ -153,11 +156,13 @@ class TapoCloudChildSwitch(TapoCloudEntity, SwitchEntity):
         await self._async_set_state(0)
 
     async def _async_set_state(self, state: int) -> None:
+        child = self._child()
+        if child is None or child.get("state") is None:
+            raise UpdateFailed("No current outlet state")
         await self.coordinator.async_send_command(
             self._device_id, _relay_request(state, self._child_id)
         )
-        child = self._child()
-        if child is not None:
+        if self._child() is child and self.coordinator.last_update_success:
             child["state"] = state
-        self.async_write_ha_state()
+            self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
