@@ -141,3 +141,37 @@ async def test_smart_write_is_never_replayed_on_expiry(bridge):
         await bridge.async_smart_request(DEVICE, write)
     bridge.tapo.async_thing_service.assert_awaited_once()
     assert bridge.tapo.token is None
+
+
+@pytest.mark.parametrize("failure", [TPLinkAuthError, TPLinkMFARequiredError])
+async def test_repeated_optional_rejections_pause_only_the_affected_cloud(bridge, failure):
+    tapo = bridge.tapo
+    tapo.token = None
+    tapo.async_login = AsyncMock(side_effect=failure("rejected"))
+    for _ in range(5):
+        assert len(await bridge.async_get_devices()) == 3
+    assert bridge.kasa.async_get_device_list.await_count == 5
+    assert tapo.async_login.await_count == 2
+    assert bridge._retry_login_at[tapo] > asyncio.get_running_loop().time()
+
+    bridge._retry_login_at[tapo] = 0
+
+    async def recovered(*_):
+        tapo.token = "new"
+
+    tapo.async_login.side_effect = recovered
+    await bridge.async_get_devices()
+    assert tapo.async_login.await_count == 3
+    assert tapo not in bridge._retry_login_at and tapo not in bridge._rejections
+
+
+async def test_locked_account_is_not_retried_next_poll(bridge):
+    from custom_components.tapo_cloud.api import ERR_ACCOUNT_LOCKED
+
+    bridge.tapo.token = None
+    bridge.tapo.async_login = AsyncMock(
+        side_effect=TPLinkAuthError("locked", ERR_ACCOUNT_LOCKED)
+    )
+    for _ in range(3):
+        await bridge.async_get_devices()
+    bridge.tapo.async_login.assert_awaited_once()

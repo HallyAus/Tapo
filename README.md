@@ -4,7 +4,7 @@ Use Home Assistant to read and control supported Tapo and Kasa devices through t
 
 ## What's new in 1.3.0
 
-* **Experimental SMART support.** If the app works but a bulb, plug or switch shows offline, the bridge can try the account's regional IoT service. A powered bulb can be connected while its light is off. Physical L530E testing is still pending.
+* **Experimental SMART support.** If the app works but a bulb, plug or switch shows offline, the bridge can try the account's regional IoT service. A powered bulb can be connected while its light is off. An L530E test exposed a missing regional server. This revision adds account discovery and needs confirmation on that bulb.
 * **More reliable polling.** Devices on the same cloud share a session renewal. One rejected login no longer triggers a retry for every offline device. A single failed SMART reading no longer fires a disconnect alert.
 * **Switch confirmation.** Legacy switches and individual outlets now require a successful relay acknowledgement before Home Assistant changes the displayed state. Writes are never automatically repeated after session expiry.
 * **Account recovery.** Reauthentication checks the original account before sending credentials. Updating a stored session no longer reloads the integration.
@@ -65,7 +65,7 @@ The cloud endpoints present certificates from TP-Link's private CA, which is bun
 
 ### Experimental support for SMART devices reported offline
 
-Some bulbs, plugs and switches work in the mobile app while the device list reports `status: 0`. When the account supplies a recognised regional IoT server, the bridge tries a `get_device_info` read through `services-sync`. A valid `device_on: false` means that the device is connected and switched off. A successful read enables control through the same service. This route does not provide transitions or energy readings.
+Some bulbs, plugs and switches work in the mobile app while the device list reports `status: 0`. When the initial listing lacks a regional IoT server, the bridge queries the signed Tapo service directory and looks for an exact match in the account’s device list. A match can specify a different region from the account. The bridge only uses validated TP-Link HTTPS origins and refuses redirects. Once it has a route, the bridge tries a `get_device_info` read through `services-sync`. A valid `device_on: false` means that the device is connected and switched off. A successful read enables control through the same service. This route does not provide transitions or energy readings.
 
 After a missed SMART read, controls become unavailable and the connection sensor reports unknown. A second consecutive miss marks the device offline. A longer cloud outage can still look like a device outage. The bridge cannot use this route if neither cloud lists the device or provides a supported regional server.
 

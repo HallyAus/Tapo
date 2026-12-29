@@ -12,7 +12,7 @@ from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import TPLinkCloudBridge, build_ssl_context
+from .api import TPLinkCloudBridge, build_ssl_context, wap_origin
 from .const import (
     CONF_KASA_HOST,
     CONF_KASA_REFRESH_TOKEN,
@@ -47,10 +47,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     # Resume with the regional hosts and refresh tokens from the last
     # session, so restarts don't need a password login (or MFA).
-    if entry.data.get(CONF_KASA_HOST):
-        bridge.kasa.host = entry.data[CONF_KASA_HOST]
-    if entry.data.get(CONF_TAPO_HOST):
-        bridge.tapo.host = entry.data[CONF_TAPO_HOST]
+    bridge.kasa.host = wap_origin(entry.data.get(CONF_KASA_HOST)) or bridge.kasa.host
+    bridge.tapo.host = wap_origin(entry.data.get(CONF_TAPO_HOST)) or bridge.tapo.host
     bridge.kasa.refresh_token = entry.data.get(CONF_KASA_REFRESH_TOKEN)
     bridge.tapo.refresh_token = entry.data.get(CONF_TAPO_REFRESH_TOKEN)
 

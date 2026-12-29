@@ -208,6 +208,13 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
             ):
                 previous = (self.data or {}).get(device.device_id)
                 if not thing_server(device.info):
+                    reason = device.info.get("_route_error")
+                    if reason in ("directory_failed", "no_matching_thing", "no_tapo_session"):
+                        device.smart_error = reason
+                        code = device.info.get("_route_code")
+                        device.smart_error_code = code if type(code) is int else None
+                    else:
+                        device.smart_error = "no_regional_route"
                     # A partial device list can omit a previously working route.
                     device.presence_uncertain = (
                         previous is not None and previous.via_thing
