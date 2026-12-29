@@ -63,7 +63,7 @@ class TapoCloudConnectivitySensor(TapoCloudEntity, BinarySensorEntity):
     @property
     def is_on(self) -> bool | None:
         device = self.device
-        return device.online if device else None
+        return device.connectivity if device else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

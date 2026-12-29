@@ -27,6 +27,7 @@ import logging
 import re
 import ssl
 import uuid
+from copy import copy
 from pathlib import Path
 from typing import Any
 
@@ -141,21 +142,23 @@ def thing_server(device: dict[str, Any]) -> str | None:
 def _thing_result(envelope: Any) -> dict[str, Any]:
     """Unwrap services-sync without including response contents in errors."""
     if isinstance(envelope, dict) and envelope.get("code") == 401:
-        raise TPLinkTokenExpiredError("IoT session expired")
+        raise TPLinkTokenExpiredError("IoT session expired", 401)
     try:
         if envelope.get("code", 0) != 0 or envelope.get("error_code", 0) != 0:
-            raise TPLinkCloudError("IoT service rejected request")
+            raise TPLinkCloudError(
+                "IoT service rejected request", envelope.get("code") or envelope.get("error_code")
+            )
         data = envelope["outputParams"]["responseData"]
         if isinstance(data, str):
             data = json.loads(data)
         if data.get("error_code", 0) != 0:
-            raise TPLinkCloudError("IoT passthrough failed")
+            raise TPLinkCloudError("IoT passthrough failed", data["error_code"])
         results = data["result"]["responses"]
         if not isinstance(results, list) or len(results) != 1:
             raise TPLinkCloudError("Expected one IoT response")
         result = results[0]
         if result.get("error_code") != 0:
-            raise TPLinkCloudError("SMART device rejected request")
+            raise TPLinkCloudError("SMART device rejected request", result.get("error_code"))
         payload = result.get("result", {})
         if isinstance(payload, dict):
             return payload
@@ -240,9 +243,13 @@ class TPLinkCloud:
                     raise TPLinkCloudError(
                         f"HTTP {response.status} from {url_path}: {response.reason}"
                     )
-                return await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-            raise TPLinkCloudError(f"Connection error calling {url_path}: {err}") from err
+                envelope = await response.json(content_type=None)
+        except (TimeoutError, aiohttp.ClientError, ValueError):
+            # Transport exceptions may include the request URL and its token.
+            raise TPLinkCloudError(f"Cloud request failed for {url_path}") from None
+        if not isinstance(envelope, dict):
+            raise TPLinkCloudError(f"Invalid cloud response for {url_path}")
+        return envelope
 
     async def _get_regional_url(self, username: str) -> str:
         body = {"appType": self._app_type, "cloudUserName": username}
@@ -342,7 +349,19 @@ class TPLinkCloud:
         envelope = await self._post(self.host, "/", {"method": "getDeviceList"})
         error_code = envelope.get("error_code")
         if error_code == 0:
-            return (envelope.get("result") or {}).get("deviceList", [])
+            result = envelope.get("result")
+            devices = result.get("deviceList") if isinstance(result, dict) else None
+            if not isinstance(devices, list):
+                raise TPLinkCloudError("Invalid device list")
+            valid = [
+                device for device in devices
+                if isinstance(device, dict)
+                and isinstance(device.get("deviceId"), str)
+                and device["deviceId"]
+            ]
+            if devices and not valid:
+                raise TPLinkCloudError("No usable records in device list")
+            return valid
         if error_code == ERR_TOKEN_EXPIRED:
             raise TPLinkTokenExpiredError("Auth token expired", error_code=error_code)
         raise TPLinkCloudError(
@@ -376,11 +395,11 @@ class TPLinkCloud:
                 timeout=REQUEST_TIMEOUT, allow_redirects=False,
             ) as response:
                 if response.status == 401:
-                    raise TPLinkTokenExpiredError("IoT session expired")
+                    raise TPLinkTokenExpiredError("IoT session expired", 401)
                 if response.status != 200:
-                    raise TPLinkCloudError(f"IoT service HTTP {response.status}")
+                    raise TPLinkCloudError(f"IoT service HTTP {response.status}", response.status)
                 envelope = await response.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        except (TimeoutError, aiohttp.ClientError, ValueError):
             raise TPLinkCloudError("IoT service request failed") from None
         return _thing_result(envelope)
 
@@ -433,15 +452,30 @@ class TPLinkCloudBridge:
         self._password = password
         self.kasa = TPLinkCloud(session, ssl_context, "kasa", term_id)
         self.tapo = TPLinkCloud(session, ssl_context, "tapo", term_id)
-        self._lock = asyncio.Lock()
+        self._login_locks = {self.kasa: asyncio.Lock(), self.tapo: asyncio.Lock()}
+        self._login_errors: dict[TPLinkCloud, TPLinkCloudError] = {}
 
     def cloud_for(self, cloud_type: str) -> TPLinkCloud:
         return self.tapo if cloud_type == "tapo" else self.kasa
 
     async def _async_ensure_login(self, cloud: TPLinkCloud) -> None:
-        """Make sure a cloud has a usable token (refresh first, then password)."""
-        if cloud.token:
-            return
+        """Share one login attempt and its outcome across this poll's devices."""
+        async with self._login_locks[cloud]:
+            if cloud.token:
+                return
+            if error := self._login_errors.get(cloud):
+                # Keep each caller's traceback separate.
+                raise copy(error)
+            try:
+                await self._async_login(cloud)
+                if not cloud.token:
+                    raise TPLinkCloudError("Cloud login returned no token")
+            except TPLinkCloudError as err:
+                self._login_errors[cloud] = copy(err)
+                raise
+
+    async def _async_login(self, cloud: TPLinkCloud) -> None:
+        """Try the refresh token before falling back to password login."""
         if cloud.refresh_token:
             try:
                 await cloud.async_refresh_login()
@@ -453,17 +487,21 @@ class TPLinkCloudBridge:
                 )
         await cloud.async_login(self.username, self._password)
 
-    async def _async_call(self, cloud: TPLinkCloud, coro_factory):
-        """Run a cloud call, transparently re-authenticating once on expiry."""
-        async with self._lock:
+    async def _async_call(self, cloud: TPLinkCloud, coro_factory, *, retry=True):
+        """Retry at most once, and only on explicit session expiry."""
+        for attempt in range(2):
             await self._async_ensure_login(cloud)
-        try:
-            return await coro_factory()
-        except TPLinkTokenExpiredError:
-            async with self._lock:
-                cloud.token = None
-                await self._async_ensure_login(cloud)
-            return await coro_factory()
+            token = cloud.token
+            try:
+                return await coro_factory()
+            except TPLinkTokenExpiredError as err:
+                # A late rejection must not discard another caller's new token.
+                if cloud.token == token:
+                    cloud.token = None
+                    if attempt:
+                        self._login_errors[cloud] = copy(err)
+                if attempt or not retry:
+                    raise
 
     async def async_get_devices(self) -> list[dict[str, Any]]:
         """Merged device list from both clouds.
@@ -472,46 +510,37 @@ class TPLinkCloudBridge:
         clouds keep the Kasa entry (V1 passthrough is the older, most
         battle-tested path).
         """
-        devices: list[dict[str, Any]] = []
-        try:
-            kasa_devices = await self._async_call(
-                self.kasa, lambda: self.kasa.async_get_device_list()
-            )
-            for device in kasa_devices:
-                device["cloud_type"] = "kasa"
-                devices.append(device)
-        except (TPLinkAuthError, TPLinkMFARequiredError):
-            raise
-        except TPLinkCloudError as err:
-            _LOGGER.warning("Kasa cloud device list failed: %s", err)
+        self._login_errors.clear()
+        devices: dict[str, dict[str, Any]] = {}
+        failures: list[TPLinkCloudError] = []
+        for name, cloud in (("kasa", self.kasa), ("tapo", self.tapo)):
+            try:
+                listed = await self._async_call(cloud, cloud.async_get_device_list)
+            except TPLinkCloudError as err:
+                failures.append(err)
+                level = (
+                    logging.DEBUG
+                    if isinstance(err, (TPLinkAuthError, TPLinkMFARequiredError))
+                    else logging.WARNING
+                )
+                _LOGGER.log(level, "%s device list failed (%s)", name, type(err).__name__)
+                continue
 
-        try:
-            tapo_devices = await self._async_call(
-                self.tapo, lambda: self.tapo.async_get_device_list()
-            )
-            known = {
-                device["deviceId"]: device for device in devices if device.get("deviceId")
-            }
-            for device in tapo_devices:
-                existing = known.get(device.get("deviceId"))
-                if existing is None:
-                    device["cloud_type"] = "tapo"
-                    devices.append(device)
-                    if device.get("deviceId"):
-                        known[device["deviceId"]] = device
+            for device in listed:
+                device_id = device["deviceId"]
+                if device_id not in devices:
+                    devices[device_id] = {**device, "cloud_type": name}
                 elif server := thing_server(device):
-                    # Preserve the Kasa route and attach the Tapo fallback.
-                    existing["appServerUrlV2"] = server
-        except (TPLinkAuthError, TPLinkMFARequiredError):
-            # The Tapo cloud rejects accounts that have never used the Tapo
-            # app; that must not break Kasa-only setups.
-            if not devices:
-                raise
-            _LOGGER.debug("Tapo cloud login rejected; continuing with Kasa only")
-        except TPLinkCloudError as err:
-            _LOGGER.warning("Tapo cloud device list failed: %s", err)
+                    # Keep the Kasa route, but retain a regional Tapo fallback.
+                    devices[device_id]["appServerUrlV2"] = server
 
-        return devices
+        # A valid empty list is different from losing both clouds. Only ask
+        # for reauthentication if both clouds actually rejected the login.
+        if len(failures) == 2:
+            if all(isinstance(e, (TPLinkAuthError, TPLinkMFARequiredError)) for e in failures):
+                raise failures[0]
+            raise TPLinkCloudError("Neither cloud returned a device list")
+        return list(devices.values())
 
     async def async_smart_request(
         self, device: dict[str, Any], command: dict[str, Any]
@@ -523,6 +552,7 @@ class TPLinkCloudBridge:
         return await self._async_call(
             self.tapo,
             lambda: self.tapo.async_thing_service(server, device["deviceId"], command),
+            retry=command.get("method") == "get_device_info",
         )
 
     async def async_device_request(

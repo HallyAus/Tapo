@@ -70,9 +70,17 @@ TP-Link runs two parallel clouds for the same account:
 | Endpoint | `n-wap.tplinkcloud.com` | `n-wap.i.tplinkcloud.com` |
 | Passthrough | V1 `{"method":"passthrough"}` on `/` | V2 `POST /api/v2/common/passthrough` |
 
-Every request is HMAC-SHA1-signed with app-level keys (the same signing the official Android apps perform), and commands are relayed to the device over the device's own persistent cloud connection. Since the device authenticates *outward* to the cloud, the local TPAP lockout is irrelevant.
+Account requests use HMAC-SHA1 signatures. The cloud relays commands over the device's own connection.
 
 The cloud endpoints present certificates from TP-Link's private CA, which is bundled with the integration.
+
+### Experimental support for SMART devices reported offline
+
+Some bulbs, plugs and switches work in the mobile app while the device list reports `status: 0`. When the account supplies a recognised regional IoT server, the bridge tries a `get_device_info` read through `services-sync`. A valid `device_on: false` means that the device is connected and switched off. A successful read enables control through the same service. This route does not provide transitions or energy readings.
+
+After a missed SMART read, controls become unavailable and the connection sensor reports unknown. A second consecutive miss marks the device offline. A longer cloud outage can still look like a device outage. The bridge cannot use this route if neither cloud lists the device or provides a supported regional server.
+
+For testing, leave the bulb powered and switch it off in the app. Check that Home Assistant reports connected and off, then turn it on, change brightness and turn it off in Home Assistant. Check the physical bulb and the state after each poll. If it fails, share only the model, firmware, `regional_server_available`, `via_thing`, `smart_error` and `smart_error_code` from diagnostics. Keep account details, identifiers, URLs and raw responses private.
 
 Protocol details were derived from the excellent GPL-3.0 [piekstra/tplink-cloud-api](https://github.com/piekstra/tplink-cloud-api) project.
 

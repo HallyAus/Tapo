@@ -19,7 +19,6 @@ from .api import (
     TPLinkMFARequiredError,
     thing_server,
 )
-from .discovery import LocalInfo, async_probe_local, normalize_mac
 from .const import (
     CONF_KASA_HOST,
     CONF_KASA_REFRESH_TOKEN,
@@ -31,10 +30,11 @@ from .const import (
     EMETER_MODEL_PREFIXES,
     EVENT_DEVICE_OFFLINE,
     EVENT_DEVICE_ONLINE,
-    STATUS_ONLINE,
     LIGHT_DEVICE_TYPES,
+    STATUS_ONLINE,
     SWITCH_DEVICE_TYPES,
 )
+from .discovery import LocalInfo, async_probe_local, normalize_mac
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -55,6 +55,10 @@ class CloudDevice:
     emeter_supported: bool | None = None
     local: LocalInfo | None = None
     via_thing: bool = False
+    presence_uncertain: bool = False
+    last_known_online: bool | None = None
+    smart_error: str | None = None
+    smart_error_code: int | None = None
 
     @property
     def device_id(self) -> str:
@@ -78,6 +82,11 @@ class CloudDevice:
     @property
     def online(self) -> bool:
         return self.via_thing or self.info.get("status") == STATUS_ONLINE
+
+    @property
+    def connectivity(self) -> bool | None:
+        """Report an inconclusive SMART poll as unknown to automations."""
+        return None if self.presence_uncertain else self.online
 
     @property
     def children(self) -> list[dict[str, Any]]:
@@ -196,23 +205,38 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                 device.info.get("status") == 0
                 and device.device_type.startswith("SMART.")
                 and device.device_type in LIGHT_DEVICE_TYPES | SWITCH_DEVICE_TYPES
-                and thing_server(device.info)
             ):
+                previous = (self.data or {}).get(device.device_id)
+                if not thing_server(device.info):
+                    # A partial device list can omit a previously working route.
+                    device.presence_uncertain = (
+                        previous is not None and previous.via_thing
+                    )
+                    return
                 async with semaphore:
                     try:
                         info = await self.bridge.async_smart_request(
                             device.info, {"method": "get_device_info"}
                         )
                     except TPLinkCloudError as err:
+                        device.smart_error = type(err).__name__
+                        if type(err.error_code) is int:
+                            device.smart_error_code = err.error_code
                         _LOGGER.debug(
                             "SMART state unavailable for %s (%s)",
-                            device.model, type(err).__name__,
+                            device.model, device.smart_error,
                         )
-                        return
-                    device.sysinfo = _smart_state(
-                        info, device.device_type in LIGHT_DEVICE_TYPES
-                    )
-                    device.via_thing = device.sysinfo is not None
+                    else:
+                        device.sysinfo = _smart_state(
+                            info, device.device_type in LIGHT_DEVICE_TYPES
+                        )
+                        device.via_thing = device.sysinfo is not None
+                        if not device.via_thing:
+                            device.smart_error = "invalid_device_on"
+                if not device.via_thing:
+                    # Status 0 alone is unreliable here. Wait for a second
+                    # miss before reporting offline, without reusing state.
+                    device.presence_uncertain = previous is None or previous.online
                 return
             if not device.online:
                 _LOGGER.debug(
@@ -300,13 +324,14 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
 
     def _fire_presence_events(self, devices: dict[str, CloudDevice]) -> None:
         """Fire events when devices join or drop off the TP-Link cloud."""
-        if not self.data:
-            return
         for device_id, device in devices.items():
-            previous = self.data.get(device_id)
-            if previous is None or previous.online == device.online:
+            previous = (self.data or {}).get(device_id)
+            before = previous.last_known_online if previous else None
+            current = device.connectivity
+            device.last_known_online = before if current is None else current
+            if current is None or before is None or before == current:
                 continue
-            event = EVENT_DEVICE_ONLINE if device.online else EVENT_DEVICE_OFFLINE
+            event = EVENT_DEVICE_ONLINE if current else EVENT_DEVICE_OFFLINE
             self.hass.bus.async_fire(
                 event,
                 {
@@ -320,7 +345,7 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
                 "%s (%s) went %s on the TP-Link cloud",
                 device.alias,
                 device.model,
-                "online" if device.online else "offline",
+                "online" if current else "offline",
             )
 
     def _persist_refresh_tokens(self) -> None:
@@ -348,6 +373,8 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         device = (self.data or {}).get(device_id)
         if device is None:
             raise UpdateFailed(f"Unknown device {device_id}")
+        if not self.last_update_success or not device.online or device.sysinfo is None:
+            raise UpdateFailed("Device has no current state")
         try:
             if device.via_thing:
                 return await self.bridge.async_smart_request(
