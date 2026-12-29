@@ -24,6 +24,7 @@
     },
     "abort": {
       "already_configured": "This TP-Link account is already configured",
+      "unique_id_mismatch": "Sign in with the TP-Link account you used to set up this entry.",
       "reauth_successful": "Re-authentication was successful"
     }
   },

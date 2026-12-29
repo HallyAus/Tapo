@@ -6,8 +6,12 @@ import uuid
 from typing import Any
 
 import voluptuous as vol
-
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, ConfigFlowResult, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlow,
+)
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -24,10 +28,10 @@ from .const import (
     CONF_KASA_REFRESH_TOKEN,
     CONF_LOCAL_PROBE,
     CONF_SCAN_INTERVAL,
-    DEFAULT_LOCAL_PROBE,
     CONF_TAPO_HOST,
     CONF_TAPO_REFRESH_TOKEN,
     CONF_TERM_ID,
+    DEFAULT_LOCAL_PROBE,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MAX_SCAN_INTERVAL,
@@ -71,18 +75,25 @@ class TapoCloudConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            self._username = user_input[CONF_USERNAME].strip()
-            self._password = user_input[CONF_PASSWORD]
-
+            username = user_input[CONF_USERNAME].strip()
+            account_id = username.lower()
             if self._reauth_entry is None:
-                await self.async_set_unique_id(self._username.lower())
+                await self.async_set_unique_id(account_id)
                 self._abort_if_unique_id_configured()
                 self._term_id = str(uuid.uuid4())
             else:
+                # Check the original account before starting a login or MFA challenge.
+                expected = self._reauth_entry.unique_id or self._reauth_entry.data.get(
+                    CONF_USERNAME, ""
+                )
+                if not account_id or account_id != expected.strip().lower():
+                    return self.async_abort(reason="unique_id_mismatch")
                 self._term_id = self._reauth_entry.data.get(
                     CONF_TERM_ID, str(uuid.uuid4())
                 )
 
+            self._username = username
+            self._password = user_input[CONF_PASSWORD]
             await self._async_create_bridge()
             self._cloud_states = {"kasa": _PENDING, "tapo": _PENDING}
             result = await self._async_advance()

@@ -139,6 +139,23 @@ def thing_server(device: dict[str, Any]) -> str | None:
     return None
 
 
+def _check_relay_result(response: dict[str, Any] | None) -> None:
+    """A successful cloud relay does not guarantee the device accepted the write."""
+    if response is None:
+        raise TPLinkCloudError("Missing relay response")
+    system = response.get("system")
+    ack = system.get("set_relay_state") if isinstance(system, dict) else None
+    if not isinstance(ack, dict) or "err_code" not in ack:
+        raise TPLinkCloudError("Missing relay acknowledgement")
+    for section in (response, system, ack):
+        for key in ("err_code", "error_code"):
+            code = section.get(key, 0)
+            if type(code) is not int:
+                raise TPLinkCloudError("Invalid relay acknowledgement")
+            if code != 0:
+                raise TPLinkCloudError("Device rejected relay command", code)
+
+
 def _thing_result(envelope: Any) -> dict[str, Any]:
     """Unwrap services-sync without including response contents in errors."""
     if isinstance(envelope, dict) and envelope.get("code") == 401:
@@ -424,6 +441,8 @@ class TPLinkCloud:
             envelope = await self._post(app_server_url, "/", body)
 
         error_code = envelope.get("error_code")
+        if type(error_code) is not int:
+            raise TPLinkCloudError("Invalid passthrough status")
         if error_code == ERR_TOKEN_EXPIRED:
             raise TPLinkTokenExpiredError("Auth token expired", error_code=error_code)
         if error_code != 0:
@@ -431,9 +450,17 @@ class TPLinkCloud:
                 envelope.get("msg") or f"passthrough failed ({error_code})",
                 error_code=error_code,
             )
-        response_data = (envelope.get("result") or {}).get("responseData")
+        result = envelope.get("result")
+        response_data = result.get("responseData") if isinstance(result, dict) else None
         if isinstance(response_data, str):
-            return json.loads(response_data)
+            try:
+                response_data = json.loads(response_data)
+            except ValueError:
+                raise TPLinkCloudError("Invalid passthrough response") from None
+        if response_data is not None and not isinstance(response_data, dict):
+            raise TPLinkCloudError("Invalid passthrough response")
+        if "set_relay_state" in request_data.get("system", {}):
+            _check_relay_result(response_data)
         return response_data
 
 
@@ -565,4 +592,9 @@ class TPLinkCloudBridge:
         return await self._async_call(
             cloud,
             lambda: cloud.async_passthrough(app_server_url, device_id, request_data),
+            # Only the known polling reads are safe to replay after expiry.
+            retry=request_data in (
+                {"system": {"get_sysinfo": None}},
+                {"emeter": {"get_realtime": {}}},
+            ),
         )

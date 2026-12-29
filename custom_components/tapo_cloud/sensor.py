@@ -1,7 +1,6 @@
 """Sensor platform: energy monitoring readings via the cloud."""
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from homeassistant.components.sensor import (
@@ -21,7 +20,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .coordinator import CloudDevice, TapoCloudCoordinator
+from .coordinator import TapoCloudCoordinator
 from .entity import TapoCloudEntity
 
 
@@ -80,20 +79,21 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: TapoCloudCoordinator = hass.data[DOMAIN][entry.entry_id]
-    known: set[str] = set()
+    # A meter can report only a subset of its readings on the first poll.
+    known: set[tuple[str, str]] = set()
 
     @callback
     def _sync_entities() -> None:
         new_entities: list[SensorEntity] = []
         for device_id, device in (coordinator.data or {}).items():
-            if device_id in known or not device.emeter_supported or not device.emeter:
+            if not device.emeter_supported or not device.emeter:
                 continue
-            known.add(device_id)
-            new_entities.extend(
-                TapoCloudSensor(coordinator, device_id, description)
-                for description in SENSOR_DESCRIPTIONS
-                if description.emeter_key in device.emeter
-            )
+            for description in SENSOR_DESCRIPTIONS:
+                key = (device_id, description.key)
+                if key in known or device.emeter.get(description.emeter_key) is None:
+                    continue
+                known.add(key)
+                new_entities.append(TapoCloudSensor(coordinator, device_id, description))
         if new_entities:
             async_add_entities(new_entities)
 
