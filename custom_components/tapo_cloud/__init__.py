@@ -27,6 +27,7 @@ from .const import (
 from .coordinator import TapoCloudCoordinator
 
 _SSL_CONTEXT_KEY = "ssl_context"
+_COOLDOWNS = f"{DOMAIN}_cooldowns"
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -45,6 +46,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.data[CONF_PASSWORD],
         entry.data[CONF_TERM_ID],
     )
+    # Setup retries and token-triggered reloads must honor existing limits.
+    deadlines = hass.data.setdefault(_COOLDOWNS, {}).setdefault(entry.entry_id, {})
+    bridge.kasa.retry_deadlines = bridge.tapo.retry_deadlines = deadlines
     # Resume with the regional hosts and refresh tokens from the last
     # session, so restarts don't need a password login (or MFA).
     if entry.data.get(CONF_KASA_HOST):
@@ -79,3 +83,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Forget in-memory deadlines when this account is removed."""
+    hass.data.get(_COOLDOWNS, {}).pop(entry.entry_id, None)

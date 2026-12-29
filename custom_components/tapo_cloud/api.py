@@ -24,8 +24,11 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import ssl
 import uuid
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +76,30 @@ class TPLinkCloudError(Exception):
     def __init__(self, message: str, error_code: int | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+def _retry_delay(value: str | None) -> int:
+    """Read Retry-After seconds or a GMT date, bounded to one day."""
+    if not value:
+        return 60
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            seconds = int(value)
+        else:
+            target = parsedate_to_datetime(value)
+            seconds = math.ceil((target - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 60
+    return max(1, min(86400, seconds))
+
+
+class TPLinkRateLimited(TPLinkCloudError):
+    """No requests should reach this cloud until its cooldown expires."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("TP-Link cloud rate limit reached", error_code=429)
+        self.retry_after = retry_after
 
 
 class TPLinkAuthError(TPLinkCloudError):
@@ -136,6 +163,7 @@ class TPLinkCloud:
         self._ssl = ssl_context
         self.cloud_type = cloud_type
         self._term_id = term_id
+        self.retry_deadlines: dict[str, float] = {}
 
         if cloud_type == "tapo":
             self._access_key = TAPO_ACCESS_KEY
@@ -176,6 +204,10 @@ class TPLinkCloud:
         with_token: bool = True,
     ) -> dict[str, Any]:
         """POST a signed request and return the parsed JSON envelope."""
+        clock = asyncio.get_running_loop().time
+        remaining = self.retry_deadlines.get(self.cloud_type, 0.0) - clock()
+        if remaining > 0:
+            raise TPLinkRateLimited(math.ceil(remaining))
         body_json = json.dumps(body)
         params = dict(self._query_params)
         if with_token and self.token:
@@ -194,6 +226,13 @@ class TPLinkCloud:
                 ssl=self._ssl,
                 timeout=REQUEST_TIMEOUT,
             ) as response:
+                if response.status == 429:
+                    now = clock()
+                    delay = _retry_delay(response.headers.get("Retry-After"))
+                    # An in-flight request must not shorten another response's limit.
+                    until = max(self.retry_deadlines.get(self.cloud_type, 0), now + delay)
+                    self.retry_deadlines[self.cloud_type] = until
+                    raise TPLinkRateLimited(math.ceil(until - now))
                 if response.status != 200:
                     raise TPLinkCloudError(
                         f"HTTP {response.status} from {url_path}: {response.reason}"
@@ -398,6 +437,7 @@ class TPLinkCloudBridge:
         """
         devices: list[dict[str, Any]] = []
         kasa_failed = False
+        limited: list[int] = []
         try:
             kasa_devices = await self._async_call(
                 self.kasa, lambda: self.kasa.async_get_device_list()
@@ -409,6 +449,8 @@ class TPLinkCloudBridge:
             raise
         except TPLinkCloudError as err:
             kasa_failed = True
+            if isinstance(err, TPLinkRateLimited):
+                limited.append(err.retry_after)
             _LOGGER.warning("Kasa cloud device list failed: %s", err)
 
         try:
@@ -424,13 +466,19 @@ class TPLinkCloudBridge:
             # The Tapo cloud rejects accounts that have never used the Tapo
             # app; that must not break Kasa-only setups.
             if not devices:
+                if limited:
+                    raise TPLinkRateLimited(min(limited)) from None
                 raise
             _LOGGER.debug("Tapo cloud login rejected; continuing with Kasa only")
         except TPLinkCloudError as err:
-            if kasa_failed:
+            if isinstance(err, TPLinkRateLimited):
+                limited.append(err.retry_after)
+            if kasa_failed and not limited:
                 raise TPLinkCloudError("Both cloud device lists failed") from err
             _LOGGER.warning("Tapo cloud device list failed: %s", err)
 
+        if limited and not devices:
+            raise TPLinkRateLimited(min(limited))
         return devices
 
     async def async_device_request(

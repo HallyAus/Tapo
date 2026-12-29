@@ -5,6 +5,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import timedelta
+from inspect import signature
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -17,6 +18,7 @@ from .api import (
     TPLinkCloudBridge,
     TPLinkCloudError,
     TPLinkMFARequiredError,
+    TPLinkRateLimited,
 )
 from .discovery import LocalInfo, async_probe_local, normalize_mac
 from .const import (
@@ -37,6 +39,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # Limit concurrent cloud requests per refresh cycle.
 _MAX_CONCURRENCY = 6
+_SUPPORTS_RETRY_AFTER = "retry_after" in signature(UpdateFailed.__init__).parameters
 
 SYSINFO_REQUEST = {"system": {"get_sysinfo": None}}
 EMETER_REQUEST = {"emeter": {"get_realtime": {}}}
@@ -136,6 +139,12 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
             if probe_task:
                 probe_task.cancel()
             raise ConfigEntryAuthFailed(str(err)) from err
+        except TPLinkRateLimited as err:
+            if probe_task:
+                probe_task.cancel()
+            if _SUPPORTS_RETRY_AFTER:
+                raise UpdateFailed(str(err), retry_after=err.retry_after) from err
+            raise UpdateFailed(str(err)) from err
         except TPLinkCloudError as err:
             if probe_task:
                 probe_task.cancel()
