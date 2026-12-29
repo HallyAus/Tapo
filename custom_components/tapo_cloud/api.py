@@ -397,6 +397,7 @@ class TPLinkCloudBridge:
         battle-tested path).
         """
         devices: list[dict[str, Any]] = []
+        kasa_failed = False
         try:
             kasa_devices = await self._async_call(
                 self.kasa, lambda: self.kasa.async_get_device_list()
@@ -407,6 +408,7 @@ class TPLinkCloudBridge:
         except (TPLinkAuthError, TPLinkMFARequiredError):
             raise
         except TPLinkCloudError as err:
+            kasa_failed = True
             _LOGGER.warning("Kasa cloud device list failed: %s", err)
 
         try:
@@ -425,6 +427,8 @@ class TPLinkCloudBridge:
                 raise
             _LOGGER.debug("Tapo cloud login rejected; continuing with Kasa only")
         except TPLinkCloudError as err:
+            if kasa_failed:
+                raise TPLinkCloudError("Both cloud device lists failed") from err
             _LOGGER.warning("Tapo cloud device list failed: %s", err)
 
         return devices
