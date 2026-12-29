@@ -5,7 +5,7 @@ TP-Link runs two parallel cloud services for the same account:
   Kasa: https://n-wap.tplinkcloud.com     (appType Kasa_Android_Mix)
   Tapo: https://n-wap.i.tplinkcloud.com   (appType TP-Link_Tapo_Android)
 
-Both use the same V2 protocol: every request is signed with HMAC-SHA1
+Account requests are signed with HMAC-SHA1
 using an app-level AccessKey/SecretKey pair, and device commands are
 relayed to the device over its own cloud connection ("passthrough").
 
@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import ssl
 import uuid
 from pathlib import Path
@@ -120,6 +121,47 @@ def _signing_headers(
             f"AccessKey={access_key}, Signature={signature}"
         ),
     }
+
+
+def thing_server(device: dict[str, Any]) -> str | None:
+    """Only send Tapo credentials to a regional TP-Link IoT app server."""
+    device_id = device.get("deviceId")
+    if not isinstance(device_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", device_id):
+        return None
+    for key in ("appServerUrlV2", "appServerUrl"):
+        url = device.get(key)
+        if isinstance(url, str) and re.fullmatch(
+            r"https://[a-z0-9-]+-app-server[.]iot[.]i[.](?:tplinknbu|tplinkcloud)[.]com/?",
+            url,
+        ):
+            return url.rstrip("/")
+    return None
+
+
+def _thing_result(envelope: Any) -> dict[str, Any]:
+    """Unwrap services-sync without including response contents in errors."""
+    if isinstance(envelope, dict) and envelope.get("code") == 401:
+        raise TPLinkTokenExpiredError("IoT session expired")
+    try:
+        if envelope.get("code", 0) != 0 or envelope.get("error_code", 0) != 0:
+            raise TPLinkCloudError("IoT service rejected request")
+        data = envelope["outputParams"]["responseData"]
+        if isinstance(data, str):
+            data = json.loads(data)
+        if data.get("error_code", 0) != 0:
+            raise TPLinkCloudError("IoT passthrough failed")
+        results = data["result"]["responses"]
+        if not isinstance(results, list) or len(results) != 1:
+            raise TPLinkCloudError("Expected one IoT response")
+        result = results[0]
+        if result.get("error_code") != 0:
+            raise TPLinkCloudError("SMART device rejected request")
+        payload = result.get("result", {})
+        if isinstance(payload, dict):
+            return payload
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    raise TPLinkCloudError("Invalid IoT service response")
 
 
 class TPLinkCloud:
@@ -308,6 +350,40 @@ class TPLinkCloud:
             error_code=error_code,
         )
 
+    async def async_thing_service(
+        self, server: str, device_id: str, command: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Run a single SMART method through the regional IoT service."""
+        if not self.token:
+            raise TPLinkTokenExpiredError("Missing Tapo session")
+        url = f"{server}/v1/things/{device_id}/services-sync"
+        headers = {
+            "Authorization": f"ut|{self.token}",
+            "app-cid": f"app:{self._app_type}:{self._term_id}",
+            "x-app-name": self._app_type,
+            "x-app-version": APP_VER,
+            "x-term-id": self._term_id,
+            "x-ospf": "Android 14",
+            "x-net-type": "wifi",
+            "x-strict": "0",
+            "x-locale": "en_US",
+        }
+        request = {"method": "multipleRequest", "params": {"requests": [command]}}
+        body = {"serviceId": "passthrough", "inputParams": {"requestData": request}}
+        try:
+            async with self._session.post(
+                url, json=body, headers=headers, ssl=self._ssl,
+                timeout=REQUEST_TIMEOUT, allow_redirects=False,
+            ) as response:
+                if response.status == 401:
+                    raise TPLinkTokenExpiredError("IoT session expired")
+                if response.status != 200:
+                    raise TPLinkCloudError(f"IoT service HTTP {response.status}")
+                envelope = await response.json(content_type=None)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            raise TPLinkCloudError("IoT service request failed") from None
+        return _thing_result(envelope)
+
     async def async_passthrough(
         self, app_server_url: str, device_id: str, request_data: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -413,11 +489,19 @@ class TPLinkCloudBridge:
             tapo_devices = await self._async_call(
                 self.tapo, lambda: self.tapo.async_get_device_list()
             )
-            known_ids = {device.get("deviceId") for device in devices}
+            known = {
+                device["deviceId"]: device for device in devices if device.get("deviceId")
+            }
             for device in tapo_devices:
-                if device.get("deviceId") not in known_ids:
+                existing = known.get(device.get("deviceId"))
+                if existing is None:
                     device["cloud_type"] = "tapo"
                     devices.append(device)
+                    if device.get("deviceId"):
+                        known[device["deviceId"]] = device
+                elif server := thing_server(device):
+                    # Preserve the Kasa route and attach the Tapo fallback.
+                    existing["appServerUrlV2"] = server
         except (TPLinkAuthError, TPLinkMFARequiredError):
             # The Tapo cloud rejects accounts that have never used the Tapo
             # app; that must not break Kasa-only setups.
@@ -428,6 +512,18 @@ class TPLinkCloudBridge:
             _LOGGER.warning("Tapo cloud device list failed: %s", err)
 
         return devices
+
+    async def async_smart_request(
+        self, device: dict[str, Any], command: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Use the Tapo session even if Kasa listed this device first."""
+        server = thing_server(device)
+        if not server:
+            raise TPLinkCloudError("Missing regional IoT server")
+        return await self._async_call(
+            self.tapo,
+            lambda: self.tapo.async_thing_service(server, device["deviceId"], command),
+        )
 
     async def async_device_request(
         self, device: dict[str, Any], request_data: dict[str, Any]

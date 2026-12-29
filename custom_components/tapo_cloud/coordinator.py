@@ -17,6 +17,7 @@ from .api import (
     TPLinkCloudBridge,
     TPLinkCloudError,
     TPLinkMFARequiredError,
+    thing_server,
 )
 from .discovery import LocalInfo, async_probe_local, normalize_mac
 from .const import (
@@ -31,6 +32,8 @@ from .const import (
     EVENT_DEVICE_OFFLINE,
     EVENT_DEVICE_ONLINE,
     STATUS_ONLINE,
+    LIGHT_DEVICE_TYPES,
+    SWITCH_DEVICE_TYPES,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -51,6 +54,7 @@ class CloudDevice:
     emeter: dict[str, Any] | None = None
     emeter_supported: bool | None = None
     local: LocalInfo | None = None
+    via_thing: bool = False
 
     @property
     def device_id(self) -> str:
@@ -73,13 +77,51 @@ class CloudDevice:
 
     @property
     def online(self) -> bool:
-        return self.info.get("status") == STATUS_ONLINE
+        return self.via_thing or self.info.get("status") == STATUS_ONLINE
 
     @property
     def children(self) -> list[dict[str, Any]]:
         if self.sysinfo:
             return self.sysinfo.get("children") or []
         return []
+
+
+def _smart_state(info: dict[str, Any], bulb: bool) -> dict[str, Any] | None:
+    """Expose only the state fields the existing light and switch entities use."""
+    if not isinstance(info.get("device_on"), bool):
+        return None
+    state = int(info["device_on"])
+    if not bulb:
+        return {"relay_state": state}
+    light = {"on_off": state}
+    for key in ("brightness", "hue", "saturation", "color_temp"):
+        if type(info.get(key)) is int:
+            light[key] = info[key]
+    return {
+        "light_state": light,
+        "is_dimmable": "brightness" in light,
+        "is_color": "hue" in light and "saturation" in light,
+        "is_variable_color_temp": "color_temp" in light,
+    }
+
+
+def _smart_command(request: dict[str, Any]) -> dict[str, Any]:
+    """Translate an existing single-endpoint control without replaying writes."""
+    if "context" in request or len(request) != 1:
+        raise TPLinkCloudError("Unsupported SMART target")
+    service = next(iter(request.values()))
+    if "transition_light_state" in service:
+        state = service["transition_light_state"]
+        params = {
+            k: state[k] for k in ("brightness", "hue", "saturation", "color_temp")
+            if k in state
+        }
+        params["device_on"] = bool(state["on_off"])
+    elif "set_relay_state" in service:
+        params = {"device_on": bool(service["set_relay_state"]["state"])}
+    else:
+        raise TPLinkCloudError("Unsupported SMART command")
+    return {"method": "set_device_info", "params": params}
 
 
 def _normalize_emeter(raw: dict[str, Any]) -> dict[str, Any]:
@@ -150,6 +192,28 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         semaphore = asyncio.Semaphore(_MAX_CONCURRENCY)
 
         async def fetch_state(device: CloudDevice) -> None:
+            if (
+                device.info.get("status") == 0
+                and device.device_type.startswith("SMART.")
+                and device.device_type in LIGHT_DEVICE_TYPES | SWITCH_DEVICE_TYPES
+                and thing_server(device.info)
+            ):
+                async with semaphore:
+                    try:
+                        info = await self.bridge.async_smart_request(
+                            device.info, {"method": "get_device_info"}
+                        )
+                    except TPLinkCloudError as err:
+                        _LOGGER.debug(
+                            "SMART state unavailable for %s (%s)",
+                            device.model, type(err).__name__,
+                        )
+                        return
+                    device.sysinfo = _smart_state(
+                        info, device.device_type in LIGHT_DEVICE_TYPES
+                    )
+                    device.via_thing = device.sysinfo is not None
+                return
             if not device.online:
                 _LOGGER.debug(
                     "Skipping %s (%s): cloud reports status %r, not online",
@@ -285,6 +349,10 @@ class TapoCloudCoordinator(DataUpdateCoordinator[dict[str, CloudDevice]]):
         if device is None:
             raise UpdateFailed(f"Unknown device {device_id}")
         try:
+            if device.via_thing:
+                return await self.bridge.async_smart_request(
+                    device.info, _smart_command(request_data)
+                )
             response = await self.bridge.async_device_request(
                 device.info, request_data
             )
